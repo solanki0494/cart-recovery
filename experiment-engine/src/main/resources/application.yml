@@ -1,0 +1,13 @@
+server.port: 8082
+
+spring:
+  application.name: experiment-engine
+  datasource:
+    url: jdbc:postgresql://localhost:15435/experiment
+    username: app
+    password: app
+  sql.init.mode: always          # runs schema.sql, then data.sql (seed) on startup
+  mvc.problemdetails.enabled: true   # same error format (RFC 9457) for validation errors
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: none
