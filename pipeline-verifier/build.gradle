@@ -1,0 +1,12 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot'
+    id 'io.spring.dependency-management'
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter'
+    implementation 'org.springframework.boot:spring-boot-starter-jackson'
+    implementation 'org.springframework:spring-web'           // RestClient for cart-service / policy-configuration
+    implementation 'org.apache.kafka:kafka-clients'           // reads cart-abandoned and reminder-send
+}

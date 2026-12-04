@@ -1,0 +1,10 @@
+spring.main.web-application-type: none
+
+logging.level.org.apache.kafka: warn
+
+app:
+  fake-clock-file: build/fake-clock.offset   # same file the services were started with
+  cart-url: http://localhost:8080
+  policy-url: http://localhost:8081
+  kafka: localhost:9092
+  experiment-id: recovery-holdout-v1         # to pick a user that lands in the holdout group
