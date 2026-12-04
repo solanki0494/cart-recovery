@@ -1,0 +1,35 @@
+spring:
+  application.name: reminder-service
+  datasource:
+    url: jdbc:postgresql://localhost:15436/reminder
+    username: app
+    password: app
+    hikari.maximum-pool-size: 20   # 8 job threads + 4 Kafka consumer threads + background jobs
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: none
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: reminder-service
+      auto-offset-reset: earliest
+    listener:
+      concurrency: 4
+
+logging.level.org.apache.kafka: warn
+
+app:
+  topic: cart-abandoned
+  dlq-topic: cart-abandoned.DLT
+  send-topic: reminder-send               # consumed by the mock sender (package sender)
+  cart-url: http://localhost:8080          # source of truth (stand-in for Cart + Order services)
+  policy-url: http://localhost:8081
+  experiment-url: http://localhost:8082
+  scheduler:
+    interval: PT5S          # how often due jobs are checked
+    threads: 8              # jobs run in parallel per instance (SKIP LOCKED keeps them apart)
+    retry-delay: PT1M       # a failing job is retried after this
+    max-attempts: 10        # then it goes to dead_job (replayable)
+  reminders:
+    cool-down: PT30M        # min gap between two reminders to the same user (any cart)
+    daily-cap: 3            # max reminders per user per 24 h
