@@ -1,0 +1,207 @@
+# Local infra. One DB per service (independent failure domains, no shared schema).
+#   cart-service -> cart-db.outbox --(WAL)--> Debezium --> Kafka cart-events --> cart-activity-processor
+#   cart-activity-processor (abandonment detector) -> cart-activity-db.outbox --(WAL)--> Debezium --> Kafka cart-abandoned
+#   reminder-service (journey, scheduler, dispatcher) -> reminder-db.outbox --(WAL)--> Debezium --> Kafka reminder-send
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,INTERNAL://:29092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      retries: 30
+
+  # 24 partitions, key = cartId, so one cart's events stay in order.
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    entrypoint: ["sh", "-c", "for t in cart-events cart-abandoned reminder-send; do
+                  /opt/kafka/bin/kafka-topics.sh --bootstrap-server=kafka:29092 --create --if-not-exists
+                  --topic=$$t --partitions=24 --replication-factor=1 || exit 1; done"]
+
+  cart-db:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical"]           # required by Debezium
+    ports: ["15432:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: cart }
+    volumes:
+      - ./cart-service/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d cart"]
+      interval: 3s
+      retries: 30
+
+  cart-activity-db:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical"]           # required by Debezium (CartAbandoned outbox)
+    ports: ["15433:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: cart_activity }
+    volumes:
+      - ./cart-activity-processor/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d cart_activity"]
+      interval: 3s
+      retries: 30
+
+  policy-db:
+    image: postgres:17
+    ports: ["15434:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: policy }
+
+  experiment-db:
+    image: postgres:17
+    ports: ["15435:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: experiment }
+
+  reminder-db:
+    image: postgres:17
+    command: ["postgres", "-c", "wal_level=logical"]           # required by Debezium (reminder-send outbox)
+    ports: ["15436:5432"]
+    environment: { POSTGRES_USER: app, POSTGRES_PASSWORD: app, POSTGRES_DB: reminder }
+    volumes:
+      - ./reminder-service/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d reminder"]
+      interval: 3s
+      retries: 30
+
+  connect:
+    image: quay.io/debezium/connect:3.7.1.Final
+    ports: ["8083:8083"]
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      cart-db: { condition: service_healthy }
+      cart-activity-db: { condition: service_healthy }
+      reminder-db: { condition: service_healthy }
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: cart-connect
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf localhost:8083/connectors > /dev/null"]
+      interval: 5s
+      retries: 40
+
+  # Idempotent: PUT creates or updates each connector config.
+  connect-init:
+    image: curlimages/curl:8.11.1
+    depends_on:
+      connect: { condition: service_healthy }
+    volumes:
+      - ./infra/debezium:/connectors:ro
+    entrypoint: ["sh", "-c", "for c in cart-outbox activity-outbox reminder-outbox; do
+                  curl -sf -X PUT -H 'Content-Type: application/json' --data @/connectors/$$c-connector.json
+                  http://connect:8083/connectors/$$c/config || exit 1; done"]
+
+  # ---------- Application services ----------
+  # Images are built without a Dockerfile (Spring Boot buildpacks), one per module, e.g.:
+  #   ./gradlew :cart-service:bootBuildImage --imageName=cart-recovery/cart-service:latest
+  # Settings in application.yml point to localhost; here environment variables point them at the containers.
+  # APP_FAKE_CLOCK_FILE: real time unless the pipeline-verifier writes ./build/fake-clock.offset.
+
+  policy-configuration:
+    image: cart-recovery/policy-configuration:latest
+    restart: unless-stopped                      # retries until its DB accepts connections
+    ports: ["8081:8081"]
+    depends_on: [policy-db]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://policy-db:5432/policy
+
+  experiment-engine:
+    image: cart-recovery/experiment-engine:latest
+    restart: unless-stopped
+    ports: ["8082:8082"]
+    depends_on: [experiment-db]
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://experiment-db:5432/experiment
+
+  cart-service:
+    image: cart-recovery/cart-service:latest
+    restart: unless-stopped
+    ports: ["8080:8080"]
+    depends_on:
+      cart-db: { condition: service_healthy }
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://cart-db:5432/cart
+      APP_FAKE_CLOCK_FILE: /fake-clock/fake-clock.offset
+    volumes:
+      - ./build:/fake-clock:ro
+
+  cart-activity-processor:
+    image: cart-recovery/cart-activity-processor:latest
+    restart: unless-stopped
+    depends_on:
+      cart-activity-db: { condition: service_healthy }
+      kafka-init: { condition: service_completed_successfully }
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://cart-activity-db:5432/cart_activity?reWriteBatchedInserts=true
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      APP_POLICY_URL: http://policy-configuration:8081
+      APP_FAKE_CLOCK_FILE: /fake-clock/fake-clock.offset
+    volumes:
+      - ./build:/fake-clock:ro
+
+  reminder-service:
+    image: cart-recovery/reminder-service:latest
+    restart: unless-stopped
+    depends_on:
+      reminder-db: { condition: service_healthy }
+      kafka-init: { condition: service_completed_successfully }
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://reminder-db:5432/reminder
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      APP_CART_URL: http://cart-service:8080
+      APP_POLICY_URL: http://policy-configuration:8081
+      APP_EXPERIMENT_URL: http://experiment-engine:8082
+      APP_FAKE_CLOCK_FILE: /fake-clock/fake-clock.offset
+    volumes:
+      - ./build:/fake-clock:ro
+
+  # ---------- Local tools for watching the system (browser) ----------
+
+  # Kafka topics, live messages, consumer groups + lag, Debezium connectors.
+  kafka-ui:
+    image: kafbat/kafka-ui:latest
+    ports: ["8090:8080"]
+    depends_on:
+      kafka: { condition: service_healthy }
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+
+  # Browse / query any of the Postgres DBs. Login: System PostgreSQL, server = cart-db | cart-activity-db |
+  # policy-db | experiment-db | reminder-db, user app, password app, database cart | cart_activity | policy | experiment | reminder.
+  adminer:
+    image: adminer:4.8.1          # 6.x silently rejects the PostgreSQL login
+    ports: ["8091:8080"]
+    environment:
+      ADMINER_DEFAULT_SERVER: cart-db
+
+  # Live logs of every container: the 5 services, Kafka, Debezium Connect, Postgres.
+  dozzle:
+    image: amir20/dozzle:latest
+    ports: ["8092:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro

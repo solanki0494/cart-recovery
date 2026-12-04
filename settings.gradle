@@ -1,0 +1,4 @@
+rootProject.name = 'cart-recovery'
+
+// Each module is a separately deployable service. No shared code between them.
+include 'cart-service', 'cart-activity-processor', 'policy-configuration', 'experiment-engine', 'reminder-service', 'pipeline-verifier'
