@@ -1,0 +1,10 @@
+spring:
+  application.name: cart-service
+  datasource:
+    url: jdbc:postgresql://localhost:15432/cart
+    username: app
+    password: app
+  mvc.problemdetails.enabled: true   # same error format (RFC 9457) for validation errors
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: none     # tables come from src/main/resources/db/schema.sql
