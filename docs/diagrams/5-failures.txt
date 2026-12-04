@@ -1,0 +1,41 @@
+title 5. Failures: nothing is lost, nothing is sent blindly
+
+participant "cart-service" as CS
+participant "Debezium\ncart-outbox" as DBZ1
+fontawesome6solid f550 "Kafka\ncart-events" as T1
+participant "cart-activity-processor\nlistener + detector" as CAP
+participant "Debezium\nactivity-outbox" as DBZ2
+fontawesome6solid f550 "Kafka\ncart-abandoned" as T2
+participant "reminder-service\nscheduler + dispatcher" as RS
+database "reminder-db" as RDB
+participant "Debezium\nreminder-outbox" as DBZ3
+fontawesome6solid f550 "Kafka\nreminder-send" as T3
+
+group A. Kafka or Debezium down (silence is not inactivity)
+CS->DBZ1:outbox rows keep being written (cart-db keeps the WAL)
+DBZ1-xT1:nothing reaches cart-events
+note over CAP:no event for 2 min → detector PAUSES\n(every cart would look idle). Timers stay due.
+DBZ1->T1:back: backlog published from the WAL, in order
+T1->CAP:batch (lag = now − oldest event)
+note over CAP:cutoff = now − lag → detection delayed, never wrong
+end
+
+group B. cart-service down when a reminder fires
+RS->RDB:claim due job reminder 1
+RS-xCS:GET /carts/c1 → connection refused
+RS->RDB:rollback; new job row at now + 1 min, attempts + 1
+loop up to 10 attempts
+RS-xCS:still down
+end
+RS->RDB:move job to dead_job (nothing sent)
+note over T3:nothing published
+note over RS,RDB:replay after recovery:\nINSERT INTO scheduled_job SELECT ... FROM dead_job
+end
+
+group C. Duplicate delivery (at-least-once)
+DBZ2->T2:CartAbandoned(c1, v0) again (Debezium restart)
+T2->RS:CartAbandoned(c1, v0)
+note over RS:journey.cart_version ≥ v0 → ignore
+RS->RDB:same reminder job fires twice?
+note over RDB:UNIQUE (cart_id, stage) WHERE status = SENT\n→ at most one SENT, one reminder-send per stage
+end

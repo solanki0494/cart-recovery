@@ -1,0 +1,44 @@
+title 2. Mid-flight cancellation: bought at minute 35
+
+actor Shopper
+participant "cart-service" as CS
+participant "Debezium\ncart-outbox" as DBZ1
+fontawesome6solid f550 "Kafka\ncart-events" as T1
+participant "cart-activity-processor\nlistener + detector" as CAP
+participant "Debezium\nactivity-outbox" as DBZ2
+fontawesome6solid f550 "Kafka\ncart-abandoned" as T2
+participant "reminder-service" as RS
+database "reminder-db" as RDB
+participant "Debezium\nreminder-outbox" as DBZ3
+fontawesome6solid f550 "Kafka\nreminder-send" as T3
+
+note over Shopper,T3:last activity 10:00, cart v5. Only the NEXT reminder exists as a job (chain).
+
+==10:30==
+CAP->DBZ2:outbox CartAbandoned(c1, v5)
+DBZ2->T2:CartAbandoned (key = c1)
+T2->RS:CartAbandoned(c1, v5)
+RS->RDB:journey ACTIVE + job reminder 1 @10:30
+RS->CS:GET /carts/c1
+CS-->RS:ACTIVE, v5
+RS->RDB:SENT reminder 1 + job reminder 2 @11:00
+DBZ3->T3:REMINDER_SEND {c1:1}
+
+==10:35==
+Shopper->CS:POST /carts/c1/checkout
+CS->DBZ1:outbox CHECKED_OUT
+DBZ1->T1:CHECKED_OUT v6 (key = c1)
+T1->CAP:cart PURCHASED (its timer is dropped when it fires)
+note over RS:nothing deletes the 11:00 job: it checks state when it fires
+
+==11:00==
+RS->RDB:poller claims job reminder 2
+RS->CS:GET /carts/c1 (source of truth, not a cache)
+CS-->RS:PURCHASED
+RS->RDB:ONE tx: notification SUPPRESSED (PURCHASED),\njourney CANCELLED, no next job
+note over T3:nothing published
+note over RS,RDB:reminder 3 is never created
+
+alt purchase commits a few ms AFTER the read (purchase-time race)
+note over RS:the read saw ACTIVE → reminder 2 can still go out.\nWindow = milliseconds. Production narrows it with an Order Service check just before handing to the provider.
+end

@@ -1,0 +1,53 @@
+title 1. Happy path: add item → abandoned → reminders 1, 2, 3
+
+actor Shopper
+participant "cart-service" as CS
+database "cart-db\ncarts + outbox" as CDB
+participant "Debezium\ncart-outbox" as DBZ1
+fontawesome6solid f550 "Kafka\ncart-events" as T1
+participant "cart-activity-processor\nlistener + detector" as CAP
+database "cart-activity-db\ncart_activity, abandonment_timer, outbox" as ADB
+participant "Debezium\nactivity-outbox" as DBZ2
+fontawesome6solid f550 "Kafka\ncart-abandoned" as T2
+participant "policy-configuration" as POL
+participant "experiment-engine" as EXP
+participant "reminder-service\njourney · scheduler · dispatcher" as RS
+database "reminder-db\njourney, scheduled_job, notification, outbox" as RDB
+participant "Debezium\nreminder-outbox" as DBZ3
+fontawesome6solid f550 "Kafka\nreminder-send" as T3
+
+note over DBZ1,T3:3 Debezium connectors in ONE Connect container; 3 topics in ONE Kafka cluster (24 partitions each, key = cartId)
+
+Shopper->CS:POST /carts/c1/add-item
+CS->CDB:ONE tx: update carts (v0) + insert outbox ITEM_ADDED
+CS-->Shopper:200
+DBZ1->CDB:read WAL (outbox insert)
+DBZ1->T1:ITEM_ADDED (key = c1)
+T1->CAP:batch of events
+CAP->POL:GET /policy (cached 1 min)
+CAP->ADB:ONE tx: lock cart row, save v0;\nnew idle period → insert timer due = T+30m, timer_pending = true
+note over CAP:later edits do NOT move the timer (debounce)
+
+==T+30m==
+CAP->ADB:detector every 5 s: claim due timers (FOR UPDATE SKIP LOCKED), lock their carts
+note over CAP:still ACTIVE, idle ≥ 30 min\n(cutoff = now − ingest lag)
+CAP->ADB:ONE tx: delete timer, timer_pending = false,\ninsert outbox CartAbandoned(c1, v0)
+DBZ2->ADB:read WAL (outbox insert)
+DBZ2->T2:CartAbandoned (key = c1)
+T2->RS:CartAbandoned(c1, v0, USER u1)
+RS->EXP:POST /assignments {u1}
+EXP-->RS:reminded (sticky, exposure logged)
+RS->POL:GET /policy (version pinned on the journey)
+RS->RDB:ONE tx: journey ACTIVE, next_stage 1\n+ job reminder 1 at lastActive + 30m (due now)
+
+RS->RDB:poller: claim due job (FOR UPDATE SKIP LOCKED), lock journey
+RS->CS:GET /carts/c1 (source of truth)
+CS-->RS:ACTIVE, v0
+note over RS:opted out? late? cool-down? daily cap? already sent?
+RS->RDB:ONE tx: delete job, notification SENT (c1, 1),\noutbox reminder-send, job reminder 2 at T+1h
+DBZ3->RDB:read WAL (outbox insert)
+DBZ3->T3:REMINDER_SEND {c1:1} (key = c1)
+note over T3:sender (not built, per brief) consumes reminder-send
+
+==T+1h and T+24h==
+note over RS,RDB:same steps for reminder 2 and 3 → journey COMPLETED

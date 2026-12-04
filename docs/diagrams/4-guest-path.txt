@@ -1,0 +1,38 @@
+title 4. Guest cart: detected, not reminded until the shopper logs in
+
+actor Guest
+participant "cart-service" as CS
+participant "Debezium\ncart-outbox" as DBZ1
+fontawesome6solid f550 "Kafka\ncart-events" as T1
+participant "cart-activity-processor\nlistener + detector" as CAP
+participant "Debezium\nactivity-outbox" as DBZ2
+fontawesome6solid f550 "Kafka\ncart-abandoned" as T2
+participant "reminder-service" as RS
+participant "experiment-engine" as EXP
+database "reminder-db" as RDB
+
+Guest->CS:add-item {GUEST, session s1}
+CS->DBZ1:outbox ITEM_ADDED
+DBZ1->T1:ITEM_ADDED v0 (owner GUEST s1)
+T1->CAP:timer @ +30m (detection is identity-blind)
+
+==+30m==
+CAP->DBZ2:outbox CartAbandoned(c1, v0, GUEST)
+DBZ2->T2:CartAbandoned (key = c1)
+T2->RS:CartAbandoned(c1, v0, GUEST)
+RS->RDB:journey INELIGIBLE (no contact, no consent)
+note over RS:no experiment assignment, no jobs
+
+==later: shopper logs in==
+Guest->CS:POST /carts/c1/link-user/u7
+CS->DBZ1:outbox USER_LINKED
+DBZ1->T1:USER_LINKED v1 (owner USER u7)
+T1->CAP:v1 ACTIVE, new idle period → timer @ login + 30m
+
+==login + 30m==
+CAP->DBZ2:outbox CartAbandoned(c1, v1, USER u7)
+DBZ2->T2:CartAbandoned (key = c1)
+T2->RS:CartAbandoned(c1, v1, USER u7)
+RS->EXP:POST /assignments {u7} (unit = userId)
+EXP-->RS:reminded or holdout
+RS->RDB:journey ACTIVE (or HOLDOUT) → reminders as in diagram 1

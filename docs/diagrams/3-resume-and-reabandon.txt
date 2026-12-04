@@ -1,0 +1,45 @@
+title 3. Shopper comes back, then abandons again (no "stage 1" spam)
+
+actor Shopper
+participant "cart-service" as CS
+participant "Debezium\ncart-outbox" as DBZ1
+fontawesome6solid f550 "Kafka\ncart-events" as T1
+participant "cart-activity-processor\nlistener + detector" as CAP
+participant "Debezium\nactivity-outbox" as DBZ2
+fontawesome6solid f550 "Kafka\ncart-abandoned" as T2
+participant "reminder-service" as RS
+database "reminder-db" as RDB
+participant "Debezium\nreminder-outbox" as DBZ3
+fontawesome6solid f550 "Kafka\nreminder-send" as T3
+
+==10:30 (last activity 10:00, v5)==
+DBZ2->T2:CartAbandoned(c1, v5)
+T2->RS:CartAbandoned(c1, v5)
+RS->RDB:journey ACTIVE, reminder 1 SENT, job reminder 2 @11:00
+DBZ3->T3:REMINDER_SEND {c1:1}
+
+==10:40==
+Shopper->CS:edit cart
+CS->DBZ1:outbox ITEM_UPDATED
+DBZ1->T1:ITEM_UPDATED v6 (key = c1)
+T1->CAP:v6 ACTIVE, new idle period → timer @11:10
+
+==11:00==
+RS->CS:GET /carts/c1 (job reminder 2, journey v5)
+CS-->RS:ACTIVE, v6
+note over RS:v6 > v5 → shopper resumed
+RS->RDB:SUPPRESSED (RESUMED), journey PAUSED, next_stage stays 2
+note over T3:nothing published
+
+==11:10==
+CAP->DBZ2:outbox CartAbandoned(c1, v6)
+DBZ2->T2:CartAbandoned(c1, v6)
+T2->RS:CartAbandoned(c1, v6)
+note over RS:existing journey PAUSED → continue at next_stage = 2,\nnever restart at 1
+RS->RDB:journey ACTIVE v6, job reminder 2 @ 10:40 + 1h = 11:40
+
+==11:40==
+RS->CS:GET /carts/c1
+CS-->RS:ACTIVE, v6
+RS->RDB:SENT reminder 2, job reminder 3 @ 10:40 + 24h
+DBZ3->T3:REMINDER_SEND {c1:2}
