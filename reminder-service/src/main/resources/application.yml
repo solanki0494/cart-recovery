@@ -20,7 +20,6 @@ logging.level.org.apache.kafka: warn
 
 app:
   topic: cart-abandoned
-  dlq-topic: cart-abandoned.DLT
   send-topic: reminder-send               # consumed by the mock sender (package sender)
   cart-url: http://localhost:8080          # source of truth (stand-in for Cart + Order services)
   policy-url: http://localhost:8081

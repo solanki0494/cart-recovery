@@ -701,6 +701,7 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | cart-abandoned | cart-activity-processor (outbox) | reminder-service | CartAbandoned, one per idle period |
 | cart-abandoned.DLT | reminder-service | Ops (manual replay) | Unparseable CartAbandoned messages |
 | reminder-send | reminder-service (outbox) | sender | "Send reminder N for this cart now", with idempotency key |
+| reminder-send.DLT | sender | Ops (manual replay) | Unparseable reminder-send messages |
 
 **REST APIs**
 
