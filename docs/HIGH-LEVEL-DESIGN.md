@@ -88,7 +88,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
 **How they talk:**
 
 - **Async (Kafka + outbox)** for everything that changes state: cart-events, cart-abandoned, reminder-send.
-- **Sync (REST)** only for reads: policy (cached), experiment assignment (once per journey), and the cart truth read (once per reminder).
+- **Sync (REST)** only for reads: policy (cached), experiment assignment (once per journey), and the cart truth read (twice per reminder: at dispatch and right before the send).
 - A logical component is not always its own deployment. The detector runs next to the cart state it needs, and the scheduler is a package inside reminder-service. Either can be split out later without changing any event.
 
 ### End-to-end flow
@@ -101,7 +101,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
    - Existing journey: continue at the next stage, never stage 1 again.
    - New journey: ask experiment-engine. Holdout → HOLDOUT. Reminded → ACTIVE, with a job for stage 1 at last\_active + 30m.
 5. When a job is due, the dispatcher runs its checks and either suppresses it or sends it in one transaction (section 7).
-6. The sender picks a channel and hands the reminder to the provider with its idempotency key.
+6. The sender checks once more (too old? reminders off? cart changed?), picks a channel and hands the reminder to the provider with its idempotency key.
 
 ### Data stores
 
@@ -111,7 +111,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
 | cart-activity-db | cart\_activity, abandonment\_timer, outbox | Timers keyed (due\_at, cart\_id), partitioned by day, old days dropped |
 | reminder-db | journey, scheduled\_job, dead\_job, notification, outbox | Jobs keyed (fire\_at, job\_key), partitioned by day; UNIQUE (cart\_id, stage) WHERE SENT |
 | experiment-db | experiment, variant, assignment | Sticky assignment doubles as the exposure log |
-| policy-db | policy | Versions never change |
+| policy-db | policy | Versions never change; the current one carries the kill switch |
 
 Time-ordered tables are partitioned by **time**, never by cartId, so "what's due now" reads one partition through the primary-key index. No scans.
 
@@ -185,7 +185,7 @@ Every service owns its database; every event leaves through an outbox
  Left arrow = the truth read before each send (reminder-service → cart-service).
 ```
 
-Each service owns its database and shares no code with the others. Shaded boxes are databases and Kafka topics; dashed boxes are mocked or not built. The arrow on the left is the one synchronous read on the critical path: the dispatcher checking Cart Service before every send.
+Each service owns its database and shares no code with the others. Shaded boxes are databases and Kafka topics; dashed boxes are mocked or not built. The arrow on the left is the synchronous read on the critical path: the dispatcher checks Cart Service before every reminder, and the sender checks it again right before the send.
 
 ### 13.1 cart-service (stand-in for Cart Service)
 
@@ -226,7 +226,7 @@ Keeps the latest state of every cart and decides when one is abandoned. Detectio
 | CartActivityService | One transaction per batch: one SELECT … FOR UPDATE for all carts, batched inserts / updates, old versions ignored. If the cart is ACTIVE and has no timer, inserts one at last\_active + window (debounce: 21 edits = 1 timer) |
 | AbandonmentDetector | Every 5 s, claims due timers (FOR UPDATE SKIP LOCKED, oldest first, 500 a batch), locks their carts, and decides: not ACTIVE → drop; edited since → re-arm; idle ≥ window → delete timer + write CartAbandoned to the outbox, one transaction |
 | IngestMonitor | cutoff = now − ingest lag, so a late or replayed stream delays detection instead of faking idleness. No events for 2 min → pause detection |
-| TimerPartitionJob | Creates the next days' timer partitions and drops empty old ones. A day still holding timers is kept |
+| TimerPartitionJob | Creates timer partitions 8 days ahead (the longest allowed offset is 7 days) and drops empty old ones. A day still holding timers is kept |
 | PolicyClient | GET /policy, cached 1 min, falls back to the built-in default (PT30M) |
 
 | Aspect | Detail |
@@ -242,11 +242,12 @@ Answers "what are the rules?": the inactivity window and the reminder offsets. O
 
 | Aspect | Detail |
 | --- | --- |
-| Owns | policy-db: policy (version, inactivity\_window, reminder\_offsets, created\_at). Seeded with version 1: PT30M; PT30M, PT1H, PT24H |
+| Owns | policy-db: policy (version, inactivity\_window, reminder\_offsets, reminders\_enabled, created\_at). Seeded with version 1: PT30M; PT30M, PT1H, PT24H |
 | API | GET /policy (latest) · GET /policy/versions/{v} (exact version) · PUT /policy (creates a new version) |
-| Rules on update | At least one offset; offsets strictly increasing; every offset ≥ the window. Otherwise 400 with the reason |
+| Rules on update | At least one offset; offsets strictly increasing; every offset ≥ the window and ≤ 7 days (job partitions exist 8 days ahead). Otherwise 400 with the reason |
 | Versioning | An update creates a new version; old versions never change. A journey stores the version it started with, so editing the policy never reshuffles reminders already scheduled |
-| Callers | Detector (window), journey manager (offsets by version). Latest cached 1 min; exact versions cached forever, since they're immutable |
+| Kill switch | remindersEnabled = false stops all reminders within about 1 minute, journeys already running included: dispatcher and sender read it from the **current** policy, not from the journey's version. Left out of a PUT, it keeps its value |
+| Callers | Detector (window), journey manager (offsets by version), dispatcher and sender (kill switch). Latest cached 1 min; exact versions cached forever, since they're immutable |
 | If it's down | Callers use the last value they fetched, or the built-in default. A config outage never stops detection |
 | Scale | Almost no load: 2 pods for availability |
 
@@ -262,8 +263,8 @@ Answers "does this shopper get reminders, and which variant?". Today it runs the
 | Sticky | The first answer is saved in assignment and returned forever, even if weights change later. No rebucketing; the assignment row is the exposure log |
 | Unit | userId, not sessionId: one person on two devices or before/after login stays in one group |
 | Extending | Message, channel, timing or frequency tests are new variants with send\_reminders = true and a setting the dispatcher reads at send time |
-| No experiment running | {experimentId: null, variant: null, sendReminders: true} |
-| If it's down | Journey manager retries, then sends with experimentId = null, so the journey is left out of the analysis instead of biasing it. A 409 from concurrent first assignments is retried, not treated as an outage |
+| No experiment running | {experimentId: null, variant: null, sendReminders: true}. So stopping an experiment is **not** a kill switch: new journeys of holdout users would be reminded too |
+| If it's down | Journey manager retries every second for up to 5 min (a restart or slow first call never skips the holdout). After that it sends with experimentId = null, so the journey is left out of the analysis. Weak spot: in such a long outage a holdout user can be reminded (section 12). A 409 from concurrent first assignments is retried, not treated as an outage |
 | Scale | One call per new journey: \~260/s average, \~2.6k/s in a sale. 2 pods average and peak, 5 in a sale |
 
 ### 13.6 reminder-service
@@ -284,7 +285,7 @@ Policy version and experiment group are fixed per journey. Bad messages go to ca
 
 **Scheduler** (JobScheduler, JobPoller, JobHandler, JobPartitionJob): a generic platform component
 
-- "Run job K at time T": scheduled\_job (fire\_at, job\_key, job\_type, payload, attempts), primary key (fire\_at, job\_key), partitioned by day. fire\_at is never updated; a move is delete + insert.
+- "Run job K at time T": scheduled\_job (fire\_at, job\_key, job\_type, payload, attempts), primary key (fire\_at, job\_key), partitioned by day. fire\_at is never updated; a move is delete + insert. A time in the past (replay of old events) becomes "now", because old days may have no partition.
 - JobPoller runs every 5 s on 8 threads per pod, claiming due jobs with FOR UPDATE SKIP LOCKED, one transaction per job, and hands each to the JobHandler registered for its type.
 - A failing job is retried after 1 min, up to 10 attempts, then moved to dead\_job (job\_key, payload, attempts, error, failed\_at). Replay = insert it back into scheduled\_job.
 - No cart code inside, so other journeys (price drops, back-in-stock) can reuse it.
@@ -296,7 +297,7 @@ Policy version and experiment group are fixed per journey. Bad messages go to ca
 3. Opted out / no contact → SUPPRESSED, CANCELLED.
 4. Next stage already due too (backlog) → SKIPPED\_LATE, move to the next stage.
 5. A reminder to this user in the last 30 min (any cart) → move the job to last send + 30 min.
-6. 3 reminders to this user in 24 h → SUPPRESSED (CAPPED).
+6. Kill switch off → SUPPRESSED (REMINDERS\_OFF). 3 reminders to this user in 24 h → SUPPRESSED (CAPPED). Either way the chain moves to the next stage.
 7. (cart, stage) already SENT → drop.
 8. Otherwise, one transaction: delete the job, insert notification SENT with its variant, insert outbox reminder-send, and schedule the next stage or mark the journey COMPLETED.
 
@@ -305,12 +306,13 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 **Sender** (ReminderSender, NotificationChannel, EmailChannel, PushChannel): mock
 
 - Reads reminder-send with its own consumer group (notification-sender), as a separate service would.
+- **Checks again right before the send**, because the event may have waited in the outbox or Kafka: older than 10 min → drop; kill switch off → drop; cart purchased, cleared or changed → drop. Cart Service down → retry until it answers or the event is too old. Drops are logged.
 - Strategy pattern: picks the channel by variant (push → PushChannel, otherwise EmailChannel). Adding SMS is one new class.
 - Mock channels log "would send" with cart, user, stage, variant and idempotency key. A real channel loads first name + current cart items, renders the versioned template, and calls its provider with the key, behind a rate limit, backoff and circuit breaker.
 
 | Aspect | Detail |
 | --- | --- |
-| Owns | reminder-db: journey (cart\_id, user\_id, cart\_version, last\_active\_at, status, next\_stage, policy\_version, experiment\_id, variant, job\_pending), scheduled\_job, dead\_job, notification (UNIQUE (cart\_id, stage) WHERE SENT; index (user\_id, created\_at) WHERE SENT), outbox |
+| Owns | reminder-db: journey (cart\_id, user\_id, cart\_version, last\_active\_at, status, next\_stage, policy\_version, experiment\_id, variant), scheduled\_job, dead\_job, notification (UNIQUE (cart\_id, stage) WHERE SENT; index (user\_id, created\_at) WHERE SENT), outbox |
 | Output | reminder-send: {idempotencyKey = cartId:stage, cartId, userId, stage, experimentId, variant, cartVersion, policyVersion, sentAt} |
 | Scale | Job ≈ 8 ms with a cached truth read; \~600 jobs/s per pod at 60% CPU. 2 pods average, 4 peak, 12 in a sale |
 
@@ -331,7 +333,7 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Service | Endpoint | Used by |
 | --- | --- | --- |
 | cart-service | POST /carts/{id}/add-item, update-item, remove-item, link-user/{userId}, checkout, clear | Shopper |
-| cart-service | GET /carts/{id} | Dispatcher (truth read) |
+| cart-service | GET /carts/{id} | Dispatcher and sender (truth reads) |
 | policy-configuration | GET /policy, GET /policy/versions/{v}, PUT /policy | Detector, journey manager, ops |
 | experiment-engine | POST /assignments, POST /experiments/{id}/stop | Journey manager, ops |
 
@@ -347,6 +349,9 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Poller interval / threads | 5 s / 8 per pod | reminder-service |
 | Job retry | every 1 min, 10 attempts, then dead\_job | reminder-service |
 | Cool-down / daily cap | 30 min / 3 per user | reminder-service |
+| Kill switch (remindersEnabled) | true | policy-configuration |
+| Longest offset | 7 days | policy-configuration |
+| Oldest reminder still sent | 10 min after dispatch | reminder-service (sender) |
 | Outbox retention | 1 day | every service |
 | Attribution window | 7 days | analytics |
 
@@ -359,5 +364,5 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Replication slot lag | Growing | Debezium / Kafka down; cart-db disk at risk |
 | DLT depth, dead\_job count | Any new entries | Bad data, or a dependency down |
 | % suppressed after scheduling | Rising | Window X too short |
-| Unsubscribe rate, reminded vs holdout | Clearly above holdout | Stop the experiment / turn reminders off |
+| Unsubscribe rate, reminded vs holdout | Clearly above holdout | Turn reminders off (remindersEnabled = false) |
 | Reminders sent after purchase | Above \~0 | Truth read or race problem |

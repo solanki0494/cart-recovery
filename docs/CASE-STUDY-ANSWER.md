@@ -56,7 +56,7 @@ The design rests on five assumptions. Each one can change, and the questions bel
 2. Is "resumed" only a cart edit, or also opening the app or viewing the cart? Today I only see cart events.
 3. If someone comes back and abandons again, restart at reminder 1 or continue? I continue, because restarting is spam.
 4. Is it OK to keep 5% of users as a permanent holdout that never gets reminders?
-5. Can Cart Service take one read per reminder (about 2k/s at peak)? See section 12.
+5. Can Cart Service take two reads per reminder (about 4k/s at peak)? See section 12.
 
 ## 3. Metrics
 
@@ -88,7 +88,7 @@ The one metric is **incremental recovery rate**: recovery in the reminded group 
 | Messages per user per day | Over-notification |
 | Cost per incremental recovered cart | \~$5k/day in email at our volume; it must pay for itself |
 
-If the reminded group's unsubscribe rate goes clearly above the holdout's, I stop the experiment or turn reminders off in config. No deploy needed.
+If the reminded group's unsubscribe rate goes clearly above the holdout's, I turn reminders off: remindersEnabled = false in the policy. It takes effect within about a minute, stops journeys already running, and needs no deploy. Stopping the *experiment* would not help: with no experiment running, everyone gets reminders, holdout included.
 
 **Operational signals, kept separate from the business numbers:**
 
@@ -115,7 +115,7 @@ The load fits one Postgres primary per service at average and peak, so there's n
 **What the numbers decide:**
 
 - **Bandwidth is tiny.** Kafka is there to buffer spikes, keep per-cart order (key = cartId) and allow replay. Not for throughput.
-- **Database writes are the real limit.** Counted per operation: \~3 rows per cart edit, \~2.4 per event in the detector, \~6 per reminder job. That's \~13.5k row writes/s on average and \~40k at peak, over 3 databases. I plan for 12k writes/s per primary (60% of \~20k; needs a load test), so average and peak fit without sharding.
+- **Database writes are the real limit.** Counted per operation: \~3 rows per cart edit, \~2.4 per event in the detector, \~6 per reminder job. That's \~13.5k row writes/s on average and \~40k at peak, over 3 databases. I plan for 12k writes/s per primary (60% of \~20k; needs a load test). Average fits easily. At peak the detector and reminder databases are at about that limit, and cart-db goes over it: 3 × 5k = 15k/s, 75% of the assumed maximum. It still fits without sharding, but with less headroom, so cart-db is the first one to load test and shard.
 - **A planned 10x sale** is when sharding becomes necessary. Cart tables shard by cartId. Timer and job tables stay **partitioned by time** (fire\_at), never by cartId; otherwise "what's due now?" has to ask every shard. If the scheduler has to split, each shard gets its own poller over its own time index.
 - **No cron scan.** Scanning a 36M-row table every minute is waste. One timer per idle cart is far cheaper.
 
@@ -214,7 +214,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
 **How they talk:**
 
 - **Async (Kafka + outbox)** for everything that changes state: cart-events, cart-abandoned, reminder-send.
-- **Sync (REST)** only for reads: policy (cached), experiment assignment (once per journey), and the cart truth read (once per reminder).
+- **Sync (REST)** only for reads: policy (cached), experiment assignment (once per journey), and the cart truth read (twice per reminder: at dispatch and right before the send).
 - A logical component is not always its own deployment. The detector runs next to the cart state it needs, and the scheduler is a package inside reminder-service. Either can be split out later without changing any event.
 
 ### End-to-end flow
@@ -227,7 +227,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
    - Existing journey: continue at the next stage, never stage 1 again.
    - New journey: ask experiment-engine. Holdout → HOLDOUT. Reminded → ACTIVE, with a job for stage 1 at last\_active + 30m.
 5. When a job is due, the dispatcher runs its checks and either suppresses it or sends it in one transaction (section 7).
-6. The sender picks a channel and hands the reminder to the provider with its idempotency key.
+6. The sender checks once more (too old? reminders off? cart changed?), picks a channel and hands the reminder to the provider with its idempotency key.
 
 ### Data stores
 
@@ -237,7 +237,7 @@ Top to bottom: a cart edit becomes a cart event, a long enough silence becomes C
 | cart-activity-db | cart\_activity, abandonment\_timer, outbox | Timers keyed (due\_at, cart\_id), partitioned by day, old days dropped |
 | reminder-db | journey, scheduled\_job, dead\_job, notification, outbox | Jobs keyed (fire\_at, job\_key), partitioned by day; UNIQUE (cart\_id, stage) WHERE SENT |
 | experiment-db | experiment, variant, assignment | Sticky assignment doubles as the exposure log |
-| policy-db | policy | Versions never change |
+| policy-db | policy | Versions never change; the current one carries the kill switch |
 
 Time-ordered tables are partitioned by **time**, never by cartId, so "what's due now" reads one partition through the primary-key index. No scans.
 
@@ -321,6 +321,8 @@ Every reminder re-checks the truth before it goes out
         │ no
   Reminded this user in the last 30 min? yes ─► move job to last send + 30 min
         │ no
+  Kill switch off? ────────────────────── yes ─► SUPPRESSED (REMINDERS_OFF)
+        │ no
   3 reminders to this user today? ─────── yes ─► SUPPRESSED (CAPPED)
         │ no
   This cart + stage already SENT? ─────── yes ─► drop it (duplicate)
@@ -343,7 +345,7 @@ Example: last edit 10:00, bought 10:35.
 | 11:00 | Reminder 2: cart PURCHASED → suppressed, journey cancelled |
 | +24 h | Reminder 3 was never created |
 
-**Weak spot, said out loud:** if they pay at 10:59:59.9 and the read happens before that commits, reminder 2 can still go out. The window is milliseconds. Closing it fully would need a lock on the cart across services, which isn't worth it. A last check against Order Service just before handing off to the provider narrows it further.
+**Weak spot, said out loud:** if they pay at 10:59:59.9 and the read happens before that commits, reminder 2 can still go out. Closing that fully would need a lock on the cart across services, which isn't worth it. The bigger gap is *after* the dispatcher's check: the event still has to pass through the outbox and Kafka, and in an outage it can wait there for hours. So the sender reads the cart again right before handing off, and drops anything older than 10 minutes. That leaves a window of milliseconds at the very end.
 
 **Re-abandonment.** If someone comes back and leaves again, the journey continues at the next stage. They never get reminder 1 twice.
 
@@ -395,14 +397,14 @@ My rule: **a missed reminder is cheaper than a wrong one.** When unsure, don't s
 | --- | --- |
 | Bad message (invalid JSON, missing field) | Goes to a DLQ topic with the reason. Retrying can't fix it |
 | Our DB is down | The Kafka batch is retried every second, never skipped. Safe because of versions |
-| Kafka / Debezium down | Events wait in each outbox (the WAL). Detector pauses. Nothing lost, only late |
+| Kafka / Debezium down | Events wait in each outbox (the WAL). Detector pauses. No cart state is lost, only late. Reminders that waited over 10 min are dropped on purpose |
 | Cart Service down when a reminder is due | Don't send. Retry the job every 1 min, 10 times, then move it to dead\_job. Replay = insert it back into scheduled\_job |
-| experiment-engine down | Still send, but mark the journey "not in experiment", so it doesn't skew the result |
+| experiment-engine down | Retry every second for up to 5 min. After that still send, but mark the journey "not in experiment" and leave it out of the analysis |
 | policy-configuration down | Use the last cached policy, or the built-in default |
 | Service crashes mid-batch | Transaction rolls back, jobs are still due, the next poll picks them up |
 | Provider fails / 429 (sender) | Rate limit per provider, backoff, circuit breaker, DLQ + replay. Dedupe by idempotency key |
 
-**Kafka down is not "just poll the DB".** Each producer keeps writing its outbox, and Postgres keeps the WAL until Debezium reads it, so nothing is lost and order is kept. Jobs already scheduled still fire, because the dispatcher reads its own DB and Cart Service, not Kafka; their send events wait in the outbox. Detection pauses on purpose, because with no events every cart would look idle. The risk is the WAL filling the cart-db disk, so I alert on replication slot lag.
+**Kafka down is not "just poll the DB".** Each producer keeps writing its outbox, and Postgres keeps the WAL until Debezium reads it, so nothing is lost and order is kept. Jobs already scheduled still fire, because the dispatcher reads its own DB and Cart Service, not Kafka; their send events wait in the outbox. When Kafka is back, the sender drops those older than 10 minutes and re-checks the cart for the rest, so nobody is reminded about a cart they bought during the outage. Detection pauses on purpose, because with no events every cart would look idle. The risk is the WAL filling the cart-db disk, so I alert on replication slot lag.
 
 **If a backlog builds up, how I'd find the cause:**
 
@@ -413,7 +415,7 @@ My rule: **a missed reminder is cheaper than a wrong one.** When unsure, don't s
 | Outbox rows not draining | Debezium / Kafka | Restart the connector, watch slot lag |
 | dead\_job growing | A dependency is down | Fix it, then replay from dead\_job |
 
-Old reminders are skipped by the "late" rule, so catching up never sends a burst of stale messages.
+Old reminders are skipped twice: by the "late" rule in the dispatcher and by the 10-minute limit in the sender. So catching up never sends several stale messages for one cart.
 
 ## 10. Secondary topics
 
@@ -464,7 +466,7 @@ The pipeline runs end to end in Docker, and the fake-clock verifier passes **12/
 | reminder-service | Journey manager, generic scheduler, dispatcher, mock channels (Strategy) |
 | pipeline-verifier | Fake-clock verifier |
 
-**How the fake clock works.** Every service reads "now" from an injected Clock. The verifier moves time forward through a shared offset file, drives real carts through the real pipeline, and checks only what comes out of Kafka (cart-abandoned and reminder-send). A step passes when the outputs match exactly, with nothing missing and nothing extra.
+**How the fake clock works.** Every service reads "now" from an injected Clock. The verifier moves time forward through a shared offset file, drives real carts through the real pipeline, and checks only what comes out of Kafka (cart-abandoned and reminder-send). A step passes when the outputs match exactly, with nothing missing and nothing extra. Outputs are counted, so the same reminder fired twice fails the run.
 
 | Cart | Behaviour | Verified |
 | --- | --- | --- |
@@ -475,7 +477,7 @@ The pipeline runs end to end in Docker, and the fake-clock verifier passes **12/
 | P5 | Guest | Detected, never reminded |
 | P6 | Comes back at +46 min, leaves again | Reminder 2 suppressed, then continues at reminder 2 (not 1) |
 
-Also tested separately: cool-down and daily cap across two carts of one user, Cart Service down (retry → dead\_job → replay, nothing sent blindly), duplicate CartAbandoned, Postgres down for 75 s, and 100k events drained at \~22k events/s on a laptop.
+Also tested separately: cool-down and daily cap across two carts of one user, Cart Service down (retry → dead\_job → replay, nothing sent blindly), duplicate CartAbandoned, Debezium paused while a shopper buys (the waiting reminder is dropped), the kill switch on a running journey, a 7-day offset, replay of a 12-day-old event, Postgres down for 75 s, and 100k events drained at \~22k events/s on a laptop.
 
 Run: build the images, docker compose up -d, then java -jar pipeline-verifier/build/libs/pipeline-verifier.jar (exit code 0 = pass). Full steps are in the repository's README.md (github.com/solanki0494/cart-recovery).
 
@@ -483,12 +485,12 @@ Run: build the images, docker compose up -d, then java -jar pipeline-verifier/bu
 
 These are the parts I'd fix or validate first before production.
 
-1. **One Cart Service read per reminder**, \~2k/s at peak. That's real load on a team I don't own. Fix: a batch "get carts" endpoint plus a status cache on their side. But a stale cache after a purchase is exactly the bug I'm avoiding, so checkout must update the cache.
+1. **Two Cart Service reads per reminder** (dispatcher and sender), \~4k/s at peak. That's real load on a team I don't own. Fix: a batch "get carts" endpoint plus a status cache on their side. But a stale cache after a purchase is exactly the bug I'm avoiding, so checkout must update the cache.
 2. **One job per transaction in the poller.** It runs 8 threads per pod (safe because of SKIP LOCKED), but each job is its own transaction and Cart Service call. For a sale I'd claim jobs in batches, as the detector does.
-3. **Only cart-service cleans up its outbox.** The other two outboxes grow until they get the same cleanup job or daily partitions.
+3. **A long experiment-engine outage leaks into the holdout.** After 5 minutes of retries we remind anyway, so a holdout user can get a reminder. The journey is left out of the analysis, but that user's other carts still count as holdout. Fix: compute the holdout locally with the same hash, or leave users reminded this way out of the analysis completely.
 4. **Opt-out is a stub.** It needs a real consent service, and an unsubscribe must take effect immediately.
 5. **The 70% / 90% / 12k-writes-per-DB numbers are guesses.** They decide cost and whether I need sharding. I'd measure them before buying provider quota.
-6. **The mock sender has no dedupe of its own.** It relies on the provider honouring the idempotency key. Without that, the sender needs a small "sent keys" table.
+6. **The mock sender has no table of its own.** It relies on the provider honouring the idempotency key to drop duplicates. And a reminder it drops still has a SENT row from the dispatcher, so it counts towards the daily cap, and "reminders sent" must be measured at the sender. A small "sent / dropped" table in the sender fixes both.
 7. **Postgres timers instead of Flink.** Right for this size and simpler to run. At \~10x I'd move detection to Flink. The CartAbandoned event stays the same, so nothing downstream changes.
 
 ## 13. Full high-level design
@@ -550,7 +552,7 @@ Every service owns its database; every event leaves through an outbox
  Left arrow = the truth read before each send (reminder-service → cart-service).
 ```
 
-Each service owns its database and shares no code with the others. Shaded boxes are databases and Kafka topics; dashed boxes are mocked or not built. The arrow on the left is the one synchronous read on the critical path: the dispatcher checking Cart Service before every send.
+Each service owns its database and shares no code with the others. Shaded boxes are databases and Kafka topics; dashed boxes are mocked or not built. The arrow on the left is the synchronous read on the critical path: the dispatcher checks Cart Service before every reminder, and the sender checks it again right before the send.
 
 ### 13.1 cart-service (stand-in for Cart Service)
 
@@ -591,7 +593,7 @@ Keeps the latest state of every cart and decides when one is abandoned. Detectio
 | CartActivityService | One transaction per batch: one SELECT … FOR UPDATE for all carts, batched inserts / updates, old versions ignored. If the cart is ACTIVE and has no timer, inserts one at last\_active + window (debounce: 21 edits = 1 timer) |
 | AbandonmentDetector | Every 5 s, claims due timers (FOR UPDATE SKIP LOCKED, oldest first, 500 a batch), locks their carts, and decides: not ACTIVE → drop; edited since → re-arm; idle ≥ window → delete timer + write CartAbandoned to the outbox, one transaction |
 | IngestMonitor | cutoff = now − ingest lag, so a late or replayed stream delays detection instead of faking idleness. No events for 2 min → pause detection |
-| TimerPartitionJob | Creates the next days' timer partitions and drops empty old ones. A day still holding timers is kept |
+| TimerPartitionJob | Creates timer partitions 8 days ahead (the longest allowed offset is 7 days) and drops empty old ones. A day still holding timers is kept |
 | PolicyClient | GET /policy, cached 1 min, falls back to the built-in default (PT30M) |
 
 | Aspect | Detail |
@@ -607,11 +609,12 @@ Answers "what are the rules?": the inactivity window and the reminder offsets. O
 
 | Aspect | Detail |
 | --- | --- |
-| Owns | policy-db: policy (version, inactivity\_window, reminder\_offsets, created\_at). Seeded with version 1: PT30M; PT30M, PT1H, PT24H |
+| Owns | policy-db: policy (version, inactivity\_window, reminder\_offsets, reminders\_enabled, created\_at). Seeded with version 1: PT30M; PT30M, PT1H, PT24H |
 | API | GET /policy (latest) · GET /policy/versions/{v} (exact version) · PUT /policy (creates a new version) |
-| Rules on update | At least one offset; offsets strictly increasing; every offset ≥ the window. Otherwise 400 with the reason |
+| Rules on update | At least one offset; offsets strictly increasing; every offset ≥ the window and ≤ 7 days (job partitions exist 8 days ahead). Otherwise 400 with the reason |
 | Versioning | An update creates a new version; old versions never change. A journey stores the version it started with, so editing the policy never reshuffles reminders already scheduled |
-| Callers | Detector (window), journey manager (offsets by version). Latest cached 1 min; exact versions cached forever, since they're immutable |
+| Kill switch | remindersEnabled = false stops all reminders within about 1 minute, journeys already running included: dispatcher and sender read it from the **current** policy, not from the journey's version. Left out of a PUT, it keeps its value |
+| Callers | Detector (window), journey manager (offsets by version), dispatcher and sender (kill switch). Latest cached 1 min; exact versions cached forever, since they're immutable |
 | If it's down | Callers use the last value they fetched, or the built-in default. A config outage never stops detection |
 | Scale | Almost no load: 2 pods for availability |
 
@@ -627,8 +630,8 @@ Answers "does this shopper get reminders, and which variant?". Today it runs the
 | Sticky | The first answer is saved in assignment and returned forever, even if weights change later. No rebucketing; the assignment row is the exposure log |
 | Unit | userId, not sessionId: one person on two devices or before/after login stays in one group |
 | Extending | Message, channel, timing or frequency tests are new variants with send\_reminders = true and a setting the dispatcher reads at send time |
-| No experiment running | {experimentId: null, variant: null, sendReminders: true} |
-| If it's down | Journey manager retries, then sends with experimentId = null, so the journey is left out of the analysis instead of biasing it. A 409 from concurrent first assignments is retried, not treated as an outage |
+| No experiment running | {experimentId: null, variant: null, sendReminders: true}. So stopping an experiment is **not** a kill switch: new journeys of holdout users would be reminded too |
+| If it's down | Journey manager retries every second for up to 5 min (a restart or slow first call never skips the holdout). After that it sends with experimentId = null, so the journey is left out of the analysis. Weak spot: in such a long outage a holdout user can be reminded (section 12). A 409 from concurrent first assignments is retried, not treated as an outage |
 | Scale | One call per new journey: \~260/s average, \~2.6k/s in a sale. 2 pods average and peak, 5 in a sale |
 
 ### 13.6 reminder-service
@@ -649,7 +652,7 @@ Policy version and experiment group are fixed per journey. Bad messages go to ca
 
 **Scheduler** (JobScheduler, JobPoller, JobHandler, JobPartitionJob): a generic platform component
 
-- "Run job K at time T": scheduled\_job (fire\_at, job\_key, job\_type, payload, attempts), primary key (fire\_at, job\_key), partitioned by day. fire\_at is never updated; a move is delete + insert.
+- "Run job K at time T": scheduled\_job (fire\_at, job\_key, job\_type, payload, attempts), primary key (fire\_at, job\_key), partitioned by day. fire\_at is never updated; a move is delete + insert. A time in the past (replay of old events) becomes "now", because old days may have no partition.
 - JobPoller runs every 5 s on 8 threads per pod, claiming due jobs with FOR UPDATE SKIP LOCKED, one transaction per job, and hands each to the JobHandler registered for its type.
 - A failing job is retried after 1 min, up to 10 attempts, then moved to dead\_job (job\_key, payload, attempts, error, failed\_at). Replay = insert it back into scheduled\_job.
 - No cart code inside, so other journeys (price drops, back-in-stock) can reuse it.
@@ -661,7 +664,7 @@ Policy version and experiment group are fixed per journey. Bad messages go to ca
 3. Opted out / no contact → SUPPRESSED, CANCELLED.
 4. Next stage already due too (backlog) → SKIPPED\_LATE, move to the next stage.
 5. A reminder to this user in the last 30 min (any cart) → move the job to last send + 30 min.
-6. 3 reminders to this user in 24 h → SUPPRESSED (CAPPED).
+6. Kill switch off → SUPPRESSED (REMINDERS\_OFF). 3 reminders to this user in 24 h → SUPPRESSED (CAPPED). Either way the chain moves to the next stage.
 7. (cart, stage) already SENT → drop.
 8. Otherwise, one transaction: delete the job, insert notification SENT with its variant, insert outbox reminder-send, and schedule the next stage or mark the journey COMPLETED.
 
@@ -670,12 +673,13 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 **Sender** (ReminderSender, NotificationChannel, EmailChannel, PushChannel): mock
 
 - Reads reminder-send with its own consumer group (notification-sender), as a separate service would.
+- **Checks again right before the send**, because the event may have waited in the outbox or Kafka: older than 10 min → drop; kill switch off → drop; cart purchased, cleared or changed → drop. Cart Service down → retry until it answers or the event is too old. Drops are logged.
 - Strategy pattern: picks the channel by variant (push → PushChannel, otherwise EmailChannel). Adding SMS is one new class.
 - Mock channels log "would send" with cart, user, stage, variant and idempotency key. A real channel loads first name + current cart items, renders the versioned template, and calls its provider with the key, behind a rate limit, backoff and circuit breaker.
 
 | Aspect | Detail |
 | --- | --- |
-| Owns | reminder-db: journey (cart\_id, user\_id, cart\_version, last\_active\_at, status, next\_stage, policy\_version, experiment\_id, variant, job\_pending), scheduled\_job, dead\_job, notification (UNIQUE (cart\_id, stage) WHERE SENT; index (user\_id, created\_at) WHERE SENT), outbox |
+| Owns | reminder-db: journey (cart\_id, user\_id, cart\_version, last\_active\_at, status, next\_stage, policy\_version, experiment\_id, variant), scheduled\_job, dead\_job, notification (UNIQUE (cart\_id, stage) WHERE SENT; index (user\_id, created\_at) WHERE SENT), outbox |
 | Output | reminder-send: {idempotencyKey = cartId:stage, cartId, userId, stage, experimentId, variant, cartVersion, policyVersion, sentAt} |
 | Scale | Job ≈ 8 ms with a cached truth read; \~600 jobs/s per pod at 60% CPU. 2 pods average, 4 peak, 12 in a sale |
 
@@ -696,7 +700,7 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Service | Endpoint | Used by |
 | --- | --- | --- |
 | cart-service | POST /carts/{id}/add-item, update-item, remove-item, link-user/{userId}, checkout, clear | Shopper |
-| cart-service | GET /carts/{id} | Dispatcher (truth read) |
+| cart-service | GET /carts/{id} | Dispatcher and sender (truth reads) |
 | policy-configuration | GET /policy, GET /policy/versions/{v}, PUT /policy | Detector, journey manager, ops |
 | experiment-engine | POST /assignments, POST /experiments/{id}/stop | Journey manager, ops |
 
@@ -712,6 +716,9 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Poller interval / threads | 5 s / 8 per pod | reminder-service |
 | Job retry | every 1 min, 10 attempts, then dead\_job | reminder-service |
 | Cool-down / daily cap | 30 min / 3 per user | reminder-service |
+| Kill switch (remindersEnabled) | true | policy-configuration |
+| Longest offset | 7 days | policy-configuration |
+| Oldest reminder still sent | 10 min after dispatch | reminder-service (sender) |
 | Outbox retention | 1 day | every service |
 | Attribution window | 7 days | analytics |
 
@@ -724,5 +731,5 @@ Every decision writes a notification row (SENT, or SUPPRESSED + reason). That gi
 | Replication slot lag | Growing | Debezium / Kafka down; cart-db disk at risk |
 | DLT depth, dead\_job count | Any new entries | Bad data, or a dependency down |
 | % suppressed after scheduling | Rising | Window X too short |
-| Unsubscribe rate, reminded vs holdout | Clearly above holdout | Stop the experiment / turn reminders off |
+| Unsubscribe rate, reminded vs holdout | Clearly above holdout | Turn reminders off (remindersEnabled = false) |
 | Reminders sent after purchase | Above \~0 | Truth read or race problem |
