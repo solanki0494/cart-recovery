@@ -185,7 +185,7 @@ Every service owns its database; every event leaves through an outbox
  Left arrow = the truth read before each send (reminder-service → cart-service).
 ```
 
-Each service owns its database and shares no code with the others. Shaded boxes are databases and Kafka topics; dashed boxes are mocked or not built. The arrow on the left is the synchronous read on the critical path: the dispatcher checks Cart Service before every reminder, and the sender checks it again right before the send.
+Each service owns its database and shares no code with the others. The small box inside a service is its database; dashed boxes are mocked or not built. The arrow on the left is the synchronous read on the critical path: the dispatcher checks Cart Service before every reminder, and the sender checks it again right before the send.
 
 ### 13.1 cart-service (stand-in for Cart Service)
 
