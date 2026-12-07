@@ -11,6 +11,7 @@ participant "reminder-service" as RS
 database "reminder-db" as RDB
 participant "Debezium\nreminder-outbox" as DBZ3
 fontawesome6solid f550 "Kafka\nreminder-send" as T3
+participant "sender (mock)" as SND
 
 note over Shopper,T3:last activity 10:00, cart v5. Only the NEXT reminder exists as a job (chain).
 
@@ -23,6 +24,10 @@ RS->CS:GET /carts/c1
 CS-->RS:ACTIVE, v5
 RS->RDB:SENT reminder 1 + job reminder 2 @11:00
 DBZ3->T3:REMINDER_SEND {c1:1}
+T3->SND:REMINDER_SEND {c1:1}
+SND->CS:GET /carts/c1 (check again right before the send)
+CS-->SND:ACTIVE, v5
+note over SND:still right → would send reminder 1
 
 ==10:35==
 Shopper->CS:POST /carts/c1/checkout
@@ -39,6 +44,11 @@ RS->RDB:ONE tx: notification SUPPRESSED (PURCHASED),\njourney CANCELLED, no next
 note over T3:nothing published
 note over RS,RDB:reminder 3 is never created
 
-alt purchase commits a few ms AFTER the read (purchase-time race)
-note over RS:the read saw ACTIVE → reminder 2 can still go out.\nWindow = milliseconds. Production narrows it with an Order Service check just before handing to the provider.
+alt purchase commits AFTER the dispatcher's read (race, or Kafka is slow)
+note over RS:the read saw ACTIVE → reminder 2 marked SENT and published
+DBZ3->T3:REMINDER_SEND {c1:2}
+T3->SND:REMINDER_SEND {c1:2}
+SND->CS:GET /carts/c1 (check again right before the send)
+CS-->SND:PURCHASED
+note over SND:dropped. Only a purchase in the last\nmilliseconds, after this read, can slip through
 end

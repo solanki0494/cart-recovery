@@ -11,12 +11,17 @@ participant "reminder-service" as RS
 database "reminder-db" as RDB
 participant "Debezium\nreminder-outbox" as DBZ3
 fontawesome6solid f550 "Kafka\nreminder-send" as T3
+participant "sender (mock)" as SND
 
 ==10:30 (last activity 10:00, v5)==
 DBZ2->T2:CartAbandoned(c1, v5)
 T2->RS:CartAbandoned(c1, v5)
 RS->RDB:journey ACTIVE, reminder 1 SENT, job reminder 2 @11:00
 DBZ3->T3:REMINDER_SEND {c1:1}
+T3->SND:REMINDER_SEND {c1:1}
+SND->CS:GET /carts/c1 (check again right before the send)
+CS-->SND:ACTIVE, v5
+note over SND:still right → would send reminder 1
 
 ==10:40==
 Shopper->CS:edit cart
@@ -43,3 +48,7 @@ RS->CS:GET /carts/c1
 CS-->RS:ACTIVE, v6
 RS->RDB:SENT reminder 2, job reminder 3 @ 10:40 + 24h
 DBZ3->T3:REMINDER_SEND {c1:2}
+T3->SND:REMINDER_SEND {c1:2}
+SND->CS:GET /carts/c1 (check again right before the send)
+CS-->SND:ACTIVE, v6
+note over SND:still right → would send reminder 2

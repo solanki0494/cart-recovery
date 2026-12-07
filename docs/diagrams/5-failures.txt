@@ -10,6 +10,9 @@ participant "reminder-service\nscheduler + dispatcher" as RS
 database "reminder-db" as RDB
 participant "Debezium\nreminder-outbox" as DBZ3
 fontawesome6solid f550 "Kafka\nreminder-send" as T3
+participant "sender (mock)" as SND
+participant "experiment-engine" as EXP
+participant "policy-configuration" as POL
 
 group A. Kafka or Debezium down (silence is not inactivity)
 CS->DBZ1:outbox rows keep being written (cart-db keeps the WAL)
@@ -38,4 +41,35 @@ T2->RS:CartAbandoned(c1, v0)
 note over RS:journey.cart_version ≥ v0 → ignore
 RS->RDB:same reminder job fires twice?
 note over RDB:UNIQUE (cart_id, stage) WHERE status = SENT\n→ at most one SENT, one reminder-send per stage
+end
+
+group D. Kafka or Debezium down after a reminder is dispatched
+RS->RDB:ONE tx: notification SENT + outbox reminder-send
+DBZ3-xT3:nothing published, the event waits in the WAL
+note over CS:meanwhile the shopper buys
+DBZ3->T3:back: REMINDER_SEND {c1:1}
+T3->SND:REMINDER_SEND {c1:1}
+alt waited more than 10 min
+note over SND:dropped (TOO_OLD)
+else waited less
+SND->CS:GET /carts/c1
+CS-->SND:PURCHASED
+note over SND:dropped (PURCHASED)
+end
+end
+
+group E. experiment-engine down when a journey starts
+T2->RS:CartAbandoned(c2, v0)
+loop every second, up to 5 min
+RS-xEXP:POST /assignments → no answer
+end
+note over RS:back within 5 min → normal assignment, holdout respected\nstill down → remind, but "not in experiment" (left out of the analysis)
+end
+
+group F. Reminders do harm: kill switch
+note over POL:ops: PUT /policy {..., remindersEnabled: false}
+RS->POL:GET /policy (current version, cached 1 min)
+POL-->RS:remindersEnabled = false
+RS->RDB:due jobs: SUPPRESSED (REMINDERS_OFF)
+note over SND:reads the same switch: events already in Kafka are dropped
 end
