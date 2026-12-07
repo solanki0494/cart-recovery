@@ -190,7 +190,7 @@ State changes flow through outbox + Kafka; only reads are direct calls
         │ Kafka: reminder-send                         │
         └──────────────────────┬───────────────────────┘
         ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─▼─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐
-        │ sender (mock)                                │
+        │ sender (mock): re-checks the cart, then logs │
         │ NotificationChannel: Email / Push, logs only │
         └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘
 ```
@@ -332,6 +332,13 @@ Every reminder re-checks the truth before it goes out
   │ All clear: send, in ONE transaction                                          │
   │ delete job + notification SENT + outbox reminder-send + schedule next stage  │
   └──────────────────────────────────────────────────────────────────────────────┘
+        │ outbox, Debezium, Kafka (can wait here in an outage)
+        ▼
+  Sender, right before handing off:
+  Over 10 min old, reminders off, or cart changed? ─ yes ─► dropped
+        │ no
+        ▼
+  Provider
 ```
 
 Why not "delete future jobs when the purchase event arrives"? The purchase event can arrive *after* the reminder fires (Kafka lag), and the shopper gets "you forgot your cart" right after paying. Reading the truth at send time is correct even then. An early cancel can be added later to save work, but correctness doesn't depend on it.
@@ -545,7 +552,7 @@ Every service owns its database; every event leaves through an outbox
    └───────────────────────────────┬──────────────────────────────┘
    ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ▼ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐   ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐
    │ sender (mock)                                                │─ ►│ Providers            │
-   │ ReminderSender: own consumer group                           │   │ email, push (not     │
+   │ ReminderSender: re-checks age, kill switch, cart             │   │ email, push (not     │
    │ NotificationChannel: EmailChannel, PushChannel               │   │ built)               │
    └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘   └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘
 

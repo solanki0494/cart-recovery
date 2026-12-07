@@ -64,7 +64,7 @@ State changes flow through outbox + Kafka; only reads are direct calls
         │ Kafka: reminder-send                         │
         └──────────────────────┬───────────────────────┘
         ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─▼─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐
-        │ sender (mock)                                │
+        │ sender (mock): re-checks the cart, then logs │
         │ NotificationChannel: Email / Push, logs only │
         └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘
 ```
@@ -178,7 +178,7 @@ Every service owns its database; every event leaves through an outbox
    └───────────────────────────────┬──────────────────────────────┘
    ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ▼ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐   ┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┐
    │ sender (mock)                                                │─ ►│ Providers            │
-   │ ReminderSender: own consumer group                           │   │ email, push (not     │
+   │ ReminderSender: re-checks age, kill switch, cart             │   │ email, push (not     │
    │ NotificationChannel: EmailChannel, PushChannel               │   │ built)               │
    └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘   └ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┘
 
