@@ -15,7 +15,8 @@ public class KafkaConfig {
 
     /**
      * A message that can't be parsed goes straight to the DLQ (retrying can't fix it).
-     * Anything else (DB down, experiment-engine down ...) is retried every second until it works.
+     * Anything else (DB down, experiment-engine down ...) is retried every second until it works
+     * (for experiment-engine: at most 5 minutes, see ExperimentClient).
      */
     @Bean
     public DefaultErrorHandler errorHandler(KafkaTemplate<String, String> kafkaTemplate) {

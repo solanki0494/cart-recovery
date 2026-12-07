@@ -30,6 +30,8 @@ app:
     threads: 8              # jobs run in parallel per instance (SKIP LOCKED keeps them apart)
     retry-delay: PT1M       # a failing job is retried after this
     max-attempts: 10        # then it goes to dead_job (replayable)
+  sender:
+    max-age: PT10M          # a reminder that waited longer (Kafka / Debezium outage) is dropped, not sent late
   reminders:
     cool-down: PT30M        # min gap between two reminders to the same user (any cart)
     daily-cap: 3            # max reminders per user per 24 h

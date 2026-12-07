@@ -13,7 +13,7 @@ import java.time.format.DateTimeFormatter;
 
 /**
  * abandonment_timer has one partition per day (UTC).
- * Creates yesterday .. today+3 ahead of time, and drops old days once they are empty
+ * Creates yesterday .. today+8 ahead of time, and drops old days once they are empty
  * (dropping a partition is instant and leaves no bloat, unlike deleting millions of rows).
  */
 @Component
@@ -21,6 +21,8 @@ public class TimerPartitionJob {
 
     private static final Logger log = LoggerFactory.getLogger(TimerPartitionJob.class);
     private static final DateTimeFormatter NAME = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    private static final int DAYS_AHEAD = 8;      // longest inactivity window (7 days, see PolicyService) + 1
 
     private final JdbcTemplate jdbc;
     private final Clock clock;
@@ -34,7 +36,7 @@ public class TimerPartitionJob {
     @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT1H")
     public void maintain() {
         LocalDate today = LocalDate.now(clock);
-        for (int day = -1; day <= 3; day++) {
+        for (int day = -1; day <= DAYS_AHEAD; day++) {
             create(today.plusDays(day));
         }
         for (int day = -7; day <= -2; day++) {

@@ -7,11 +7,15 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * current(): the policy for NEW journeys (asked every time; falls back to the last one seen, then the default).
+ * current(): the policy for NEW journeys, and the kill switch for ALL journeys. Cached for 1 minute;
+ *            falls back to the last one seen, then the default.
  * version(v): the policy of an EXISTING journey. Versions never change, so they are cached forever.
  */
 @Component
@@ -19,16 +23,27 @@ public class PolicyClient {
 
     private static final Logger log = LoggerFactory.getLogger(PolicyClient.class);
 
-    private final RestClient restClient;
-    private final Map<Integer, Policy> versions = new ConcurrentHashMap<>();
-    private volatile Policy lastCurrent = Policy.DEFAULT;
+    private static final Duration REFRESH_EVERY = Duration.ofMinutes(1);
 
-    public PolicyClient(@Value("${app.policy-url}") String policyUrl) {
+    private final RestClient restClient;
+    private final Clock clock;
+    private final Map<Integer, Policy> versions = new ConcurrentHashMap<>();
+    private Policy lastCurrent = Policy.DEFAULT;
+    private Instant fetchedAt = Instant.EPOCH;
+
+    public PolicyClient(@Value("${app.policy-url}") String policyUrl, Clock clock) {
+        this.clock = clock;
         this.restClient = Http.client(policyUrl);
         versions.put(0, Policy.DEFAULT);
     }
 
-    public Policy current() {
+    /** synchronized: while one thread refreshes, the others wait instead of acting on an outdated kill switch. */
+    public synchronized Policy current() {
+        Instant now = clock.instant();
+        if (!now.isAfter(fetchedAt.plus(REFRESH_EVERY))) {
+            return lastCurrent;
+        }
+        fetchedAt = now;
         try {
             lastCurrent = restClient.get().uri("/policy").retrieve().body(Policy.class);
             versions.put(lastCurrent.version(), lastCurrent);

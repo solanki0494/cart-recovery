@@ -44,7 +44,7 @@ CREATE TABLE notification (
     user_id    text        NOT NULL,
     stage      int         NOT NULL,
     status     text        NOT NULL CHECK (status IN ('SENT', 'SUPPRESSED')),
-    reason     text,                    -- PURCHASED, CLEARED, RESUMED, OPTED_OUT, SKIPPED_LATE, CAPPED ...
+    reason     text,                    -- PURCHASED, CLEARED, RESUMED, OPTED_OUT, SKIPPED_LATE, REMINDERS_OFF, CAPPED ...
     variant    text,
     created_at timestamptz NOT NULL
 );

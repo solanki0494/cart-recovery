@@ -15,6 +15,9 @@ import java.util.List;
 @Service
 public class PolicyService {
 
+    /** The timer and job tables have daily partitions for the next 8 days; a later reminder would have no partition. */
+    private static final Duration MAX_OFFSET = Duration.ofDays(7);
+
     private final PolicyRepository policyRepository;
     private final Clock clock;
 
@@ -39,9 +42,12 @@ public class PolicyService {
     @Transactional
     public Policy update(PolicyRequest request) {
         validate(request.inactivityWindow(), request.reminderOffsets());
-        int nextVersion = getCurrent().getVersion() + 1;
+        Policy current = getCurrent();
+        boolean remindersEnabled = request.remindersEnabled() != null
+                ? request.remindersEnabled() : current.isRemindersEnabled();
         return policyRepository.save(
-                new Policy(nextVersion, request.inactivityWindow(), request.reminderOffsets(), clock.instant()));
+                new Policy(current.getVersion() + 1, request.inactivityWindow(), request.reminderOffsets(),
+                        remindersEnabled, clock.instant()));
     }
 
     private void validate(Duration window, List<Duration> offsets) {
@@ -51,6 +57,9 @@ public class PolicyService {
         for (int i = 0; i < offsets.size(); i++) {
             if (offsets.get(i).compareTo(window) < 0) {
                 throw new InvalidPolicyException("reminder " + offsets.get(i) + " is before the cart is abandoned (" + window + ")");
+            }
+            if (offsets.get(i).compareTo(MAX_OFFSET) > 0) {
+                throw new InvalidPolicyException("reminder " + offsets.get(i) + " is later than the maximum (" + MAX_OFFSET + ")");
             }
             if (i > 0 && offsets.get(i).compareTo(offsets.get(i - 1)) <= 0) {
                 throw new InvalidPolicyException("reminderOffsets must be strictly increasing");

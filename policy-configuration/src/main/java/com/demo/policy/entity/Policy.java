@@ -19,15 +19,18 @@ public class Policy {
     private int version;
     private String inactivityWindow;
     private String reminderOffsets;   // "PT30M,PT1H,PT24H"
+    private boolean remindersEnabled; // kill switch: false = nobody is reminded
     private Instant createdAt;
 
     protected Policy() {              // required by JPA
     }
 
-    public Policy(int version, Duration inactivityWindow, List<Duration> reminderOffsets, Instant createdAt) {
+    public Policy(int version, Duration inactivityWindow, List<Duration> reminderOffsets,
+                  boolean remindersEnabled, Instant createdAt) {
         this.version = version;
         this.inactivityWindow = inactivityWindow.toString();
         this.reminderOffsets = reminderOffsets.stream().map(Duration::toString).collect(Collectors.joining(","));
+        this.remindersEnabled = remindersEnabled;
         this.createdAt = createdAt;
     }
 
@@ -41,5 +44,9 @@ public class Policy {
 
     public List<Duration> getReminderOffsets() {
         return Arrays.stream(reminderOffsets.split(",")).map(Duration::parse).toList();
+    }
+
+    public boolean isRemindersEnabled() {
+        return remindersEnabled;
     }
 }

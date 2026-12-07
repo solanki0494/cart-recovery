@@ -36,7 +36,8 @@ public class CartApi {
     /** The brief's defaults: abandoned after 30 min; reminders at 30 min, 1 h, 24 h after the last activity. */
     public void useDefaultPolicy() {
         policy.put().uri("/policy").contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("inactivityWindow", "PT30M", "reminderOffsets", List.of("PT30M", "PT1H", "PT24H")))
+                .body(Map.of("inactivityWindow", "PT30M", "reminderOffsets", List.of("PT30M", "PT1H", "PT24H"),
+                        "remindersEnabled", true))
                 .retrieve().toBodilessEntity();
     }
 }

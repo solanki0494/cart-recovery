@@ -7,11 +7,11 @@ import java.time.Instant;
 import java.util.List;
 
 @JsonIgnoreProperties(ignoreUnknown = true)
-public record Policy(int version, List<Duration> reminderOffsets) {
+public record Policy(int version, List<Duration> reminderOffsets, boolean remindersEnabled) {
 
     /** Used only if policy-configuration has never answered (version 0 = built-in default). */
     public static final Policy DEFAULT = new Policy(0,
-            List.of(Duration.ofMinutes(30), Duration.ofHours(1), Duration.ofHours(24)));
+            List.of(Duration.ofMinutes(30), Duration.ofHours(1), Duration.ofHours(24)), true);
 
     public int stages() {
         return reminderOffsets.size();

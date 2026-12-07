@@ -113,10 +113,13 @@ public class ReminderDispatcher implements JobHandler {
             return;
         }
 
-        // 5. Daily cap, then send (at most once per cart and stage).
+        // 5. Kill switch (current policy, not the journey's version: it must stop running journeys too),
+        //    daily cap, then send (at most once per cart and stage).
         long sentToday = notificationRepository.countByUserIdAndStatusAndCreatedAtAfter(
                 journey.getUserId(), Notification.SENT, now.minus(Duration.ofDays(1)));
-        if (sentToday >= dailyCap) {
+        if (!policyClient.current().remindersEnabled()) {
+            suppress(journey, stage, "REMINDERS_OFF", now);
+        } else if (sentToday >= dailyCap) {
             suppress(journey, stage, "CAPPED", now);
         } else if (!notificationRepository.existsByCartIdAndStageAndStatus(journey.getCartId(), stage, Notification.SENT)) {
             send(journey, stage, now);

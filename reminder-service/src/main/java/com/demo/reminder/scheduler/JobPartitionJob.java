@@ -11,12 +11,14 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 
-/** scheduled_job has one partition per day (UTC): create yesterday .. today+3, drop old days once empty. */
+/** scheduled_job has one partition per day (UTC): create yesterday .. today+8, drop old days once empty. */
 @Component
 public class JobPartitionJob {
 
     private static final Logger log = LoggerFactory.getLogger(JobPartitionJob.class);
     private static final DateTimeFormatter NAME = DateTimeFormatter.ofPattern("yyyyMMdd");
+
+    private static final int DAYS_AHEAD = 8;      // longest reminder offset (7 days, see PolicyService) + 1
 
     private final JdbcTemplate jdbc;
     private final Clock clock;
@@ -30,7 +32,7 @@ public class JobPartitionJob {
     @Scheduled(fixedDelayString = "PT1H", initialDelayString = "PT1H")
     public void maintain() {
         LocalDate today = LocalDate.now(clock);
-        for (int day = -1; day <= 3; day++) {
+        for (int day = -1; day <= DAYS_AHEAD; day++) {
             create(today.plusDays(day));
         }
         for (int day = -7; day <= -2; day++) {

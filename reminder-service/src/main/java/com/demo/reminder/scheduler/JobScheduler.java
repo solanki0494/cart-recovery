@@ -31,8 +31,10 @@ public class JobScheduler {
         this.maxAttempts = maxAttempts;
     }
 
+    /** A time in the past (replaying old events) becomes "now": old days may no longer have a partition. */
     public void schedule(String jobType, String jobKey, Instant fireAt, String payload) {
-        jobRepository.save(new ScheduledJob(fireAt, jobKey, jobType, payload, 0));
+        Instant now = clock.instant();
+        jobRepository.save(new ScheduledJob(fireAt.isBefore(now) ? now : fireAt, jobKey, jobType, payload, 0));
     }
 
     /** The handler threw: try again after retry-delay, or move the job to dead_job after max-attempts. */

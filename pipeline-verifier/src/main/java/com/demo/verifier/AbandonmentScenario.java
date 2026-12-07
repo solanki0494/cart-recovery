@@ -8,9 +8,9 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.UUID;
 
 /**
@@ -81,8 +81,8 @@ public class AbandonmentScenario implements CommandLineRunner, ExitCodeGenerator
                 step(24 * 60 + 11, "P3 reminder 3", null, List.of(), List.of("P3 reminder 3")),
                 step(24 * 60 + 47, "P6 reminder 3", null, List.of(), List.of("P6 reminder 3")));
 
-        Set<String> expectedAbandoned = new TreeSet<>();
-        Set<String> expectedSent = new TreeSet<>();
+        List<String> expectedAbandoned = new ArrayList<>();
+        List<String> expectedSent = new ArrayList<>();
         System.out.printf("%nFake-clock verifier (run %s) — T0 = %s%n%n", run, t0);
         for (Step step : steps) {
             clock.jumpTo(t0.plus(step.at()));
@@ -91,6 +91,8 @@ public class AbandonmentScenario implements CommandLineRunner, ExitCodeGenerator
             }
             expectedAbandoned.addAll(step.newAbandoned());
             expectedSent.addAll(step.newSent());
+            Collections.sort(expectedAbandoned);      // the recorder returns sorted lists
+            Collections.sort(expectedSent);
             check(step, heartbeat, expectedAbandoned, expectedSent);
         }
         System.out.printf("%n%s: %d of %d steps passed. Restart the services before using them with real time again.%n",
@@ -99,7 +101,7 @@ public class AbandonmentScenario implements CommandLineRunner, ExitCodeGenerator
     }
 
     /** Waits until the outputs match (or 60 s), keeps site traffic flowing meanwhile, then reports. */
-    private void check(Step step, String heartbeat, Set<String> expectedAbandoned, Set<String> expectedSent) {
+    private void check(Step step, String heartbeat, List<String> expectedAbandoned, List<String> expectedSent) {
         long deadline = System.nanoTime() + WAIT_FOR_PIPELINE.toNanos();
         long settleUntil = Long.MAX_VALUE;
         while (System.nanoTime() < Math.min(deadline, settleUntil)) {
@@ -125,16 +127,16 @@ public class AbandonmentScenario implements CommandLineRunner, ExitCodeGenerator
     }
 
     private static String describe(Step step) {
-        List<String> news = new java.util.ArrayList<>(step.newAbandoned().stream().map(a -> "abandoned " + a).toList());
+        List<String> news = new ArrayList<>(step.newAbandoned().stream().map(a -> "abandoned " + a).toList());
         news.addAll(step.newSent().stream().map(s -> "sent " + s).toList());
         return news.isEmpty() ? "(nothing new fired)" : String.join(", ", news);
     }
 
-    private static void report(String what, Set<String> expected, Set<String> actual) {
-        Set<String> missing = new TreeSet<>(expected);
-        missing.removeAll(actual);
-        Set<String> extra = new TreeSet<>(actual);
-        extra.removeAll(expected);
+    private static void report(String what, List<String> expected, List<String> actual) {
+        List<String> missing = new ArrayList<>(expected);
+        actual.forEach(missing::remove);                  // removes one copy each, so duplicates are left over
+        List<String> extra = new ArrayList<>(actual);
+        expected.forEach(extra::remove);
         if (!missing.isEmpty() || !extra.isEmpty()) {
             System.out.printf("           %s missing: %s   unexpected: %s%n", what, missing, extra);
         }

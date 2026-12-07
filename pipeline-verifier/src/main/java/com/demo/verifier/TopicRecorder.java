@@ -11,16 +11,13 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.TreeSet;
+import java.util.*;
 
 /**
  * Watches the pipeline's two outputs, starting from "now" (older messages are ignored):
  *   cart-abandoned -> "P1 v0"        (which carts were detected, and for which idle period)
  *   reminder-send  -> "P1 reminder 1" (which reminders actually fired)
- * Only carts of the current run (id prefix) are recorded.
+ * Only carts of the current run (id prefix) are recorded. Lists, not sets: a reminder fired twice must show up twice.
  */
 @Component
 public class TopicRecorder implements AutoCloseable {
@@ -30,8 +27,8 @@ public class TopicRecorder implements AutoCloseable {
 
     private final KafkaConsumer<String, String> consumer;
     private final JsonMapper jsonMapper;
-    private final Set<String> abandoned = new TreeSet<>();
-    private final Set<String> sent = new TreeSet<>();
+    private final List<String> abandoned = new ArrayList<>();
+    private final List<String> sent = new ArrayList<>();
     private String runPrefix;
 
     public TopicRecorder(@Value("${app.kafka}") String bootstrapServers, JsonMapper jsonMapper) {
@@ -46,9 +43,11 @@ public class TopicRecorder implements AutoCloseable {
     /** Start listening at the current end of both topics. */
     public void start(String runPrefix) {
         this.runPrefix = runPrefix;
-        List<TopicPartition> partitions = consumer.partitionsFor(ABANDONED).stream()
+        List<TopicPartition> partitions = consumer.partitionsFor(ABANDONED)
+                .stream()
                 .map(p -> new TopicPartition(p.topic(), p.partition())).toList();
-        List<TopicPartition> all = new java.util.ArrayList<>(partitions);
+
+        List<TopicPartition> all = new ArrayList<>(partitions);
         consumer.partitionsFor(SENT).forEach(p -> all.add(new TopicPartition(p.topic(), p.partition())));
         consumer.assign(all);
         consumer.seekToEnd(all);
@@ -72,8 +71,8 @@ public class TopicRecorder implements AutoCloseable {
         }
     }
 
-    public Set<String> abandoned() { return abandoned; }
-    public Set<String> sent() { return sent; }
+    public List<String> abandoned() { return abandoned.stream().sorted().toList(); }
+    public List<String> sent() { return sent.stream().sorted().toList(); }
 
     @Override
     public void close() {
